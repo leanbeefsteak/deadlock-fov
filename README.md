@@ -2,7 +2,7 @@
 
 A slider that makes your view in Deadlock wider than the in-game setting allows, and puts it back after game updates.
 
-![The app: a slider with the current FOV above it](screenshot.png)
+![The app: a slider with the FOV in degrees and the config value above it](screenshot.png)
 
 ## Install
 
@@ -13,7 +13,7 @@ It runs on 64-bit Windows. The exe isn't signed, so Windows may say it "protecte
 
 ## Use
 
-- Move the slider. It saves by itself.
+- Move the slider, or click either number and type your own. It saves by itself.
 - Restart Deadlock to see the change.
 - **After a game update, open the app once.** Updates can wipe the setting, and opening the app puts it back.
 
@@ -23,7 +23,7 @@ The app finds Deadlock through Steam. If it can't, drag the game's `gameinfo.gi`
 
 It sets one line, `"r_aspectratio"`, in the `ConVars` section of `gameinfo.gi`, and touches nothing else in that file. It remembers your value in `%APPDATA%\deadlock-fov\value.txt`.
 
-The FOV in degrees is an estimate. The number in brackets is the exact value in the file. High values can look stretched or fisheyed.
+The FOV in degrees is an estimate. The other number is the exact value in the file. High values can look stretched or fisheyed.
 
 **To undo it**, delete the `r_aspectratio` line and the `%APPDATA%\deadlock-fov` folder.
 

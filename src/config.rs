@@ -1,10 +1,11 @@
 //! Reads and edits the `r_aspectratio` line in Deadlock's gameinfo.gi.
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 const DEADLOCK_APP_ID: u32 = 1422450;
+const DROP_HINT: &str = "If Deadlock is installed, drag its gameinfo.gi file onto this app.";
 
 /// The game's config file, and where we remember the value (outside the game folder, so updates can't wipe it).
 pub struct Files {
@@ -16,6 +17,8 @@ pub struct Loaded {
     pub value: Option<f64>,
     /// An update had wiped the value and it was put back.
     pub restored: bool,
+    /// False when the value couldn't be stored for the next update.
+    pub remembered: bool,
 }
 
 impl Files {
@@ -35,51 +38,53 @@ impl Files {
     pub fn load(&self) -> Result<Loaded, String> {
         let data = fs::read(&self.config).map_err(|e| format!("Couldn't read gameinfo.gi: {e}"))?;
         if let Some(value) = read_value(&data)? {
-            self.remember(value)?; // also remembers a value typed in by hand
             return Ok(Loaded {
                 value: Some(value),
                 restored: false,
+                remembered: self.remember(value), // also a value typed into the file by hand
             });
         }
         let value = fs::read(&self.saved).ok().and_then(|text| parse(&text));
-        if let Some(value) = value {
-            self.save(value)?;
-        }
+        let remembered = value.map_or(Ok(true), |value| self.save(value))?;
         Ok(Loaded {
             value,
             restored: value.is_some(),
+            remembered,
         })
     }
 
-    pub fn save(&self, value: f64) -> Result<(), String> {
+    /// Returns whether the value was also remembered for the next update.
+    pub fn save(&self, value: f64) -> Result<bool, String> {
         let data = fs::read(&self.config).map_err(|e| format!("Couldn't read gameinfo.gi: {e}"))?;
         let data = with_value(&data, value)?;
         replace_file(&self.config, &data).map_err(|e| format!("Couldn't write gameinfo.gi: {e}"))?;
-        self.remember(value)
+        Ok(self.remember(value))
     }
 
-    fn remember(&self, value: f64) -> Result<(), String> {
-        let write = || {
-            fs::create_dir_all(self.saved.parent().unwrap_or(Path::new("")))?;
-            fs::write(&self.saved, format!("{value:.2}"))
-        };
-        write().map_err(|e| format!("Couldn't remember your value for the next update: {e}"))
+    fn remember(&self, value: f64) -> bool {
+        _ = self.saved.parent().map(fs::create_dir_all); // if this fails, so does the write
+        fs::write(&self.saved, format!("{value:.2}")).is_ok()
     }
 }
 
 fn find_in_steam() -> Result<PathBuf, String> {
-    let steam = steamlocate::locate().map_err(|e| format!("Couldn't find Steam: {e}"))?;
+    let steam = steamlocate::locate().map_err(|e| format!("Couldn't find Steam: {e}\n{DROP_HINT}"))?;
     let (app, library) = steam
         .find_app(DEADLOCK_APP_ID)
-        .map_err(|e| format!("Couldn't read your Steam library: {e}"))?
-        .ok_or("Steam doesn't have Deadlock installed. If it is, drop its gameinfo.gi file onto this app.")?;
+        .map_err(|e| format!("Couldn't read your Steam library: {e}\n{DROP_HINT}"))?
+        .ok_or_else(|| format!("Steam doesn't list Deadlock as installed.\n{DROP_HINT}"))?;
     Ok(library.resolve_app_dir(&app).join(r"game\citadel\gameinfo.gi"))
 }
 
 /// Writes next to the file and swaps it in, so a crash never leaves a half-written game config.
 fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("gi.fovtmp");
-    fs::write(&tmp, data)
+    let write = || {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all() // on the disk before the swap, so a power cut can't leave an empty config
+    };
+    write()
         .and_then(|()| fs::rename(&tmp, path))
         .inspect_err(|_| _ = fs::remove_file(&tmp))
 }
@@ -130,8 +135,11 @@ fn scan(data: &[u8]) -> Result<Scan, String> {
         let words = words(line);
         if let Some(key) = words.first().map(|r| &line[r.clone()]) {
             if key.eq_ignore_ascii_case(b"r_aspectratio") {
+                let unclosed = |r: &Range<usize>| line[r.start - 1] == b'"' && line.get(r.end) != Some(&b'"');
                 match words.get(1) {
-                    Some(r) if &line[r.clone()] != b"{" => scan.values.push(start + r.start..start + r.end),
+                    Some(r) if &line[r.clone()] != b"{" && !unclosed(r) => {
+                        scan.values.push(start + r.start..start + r.end)
+                    }
                     _ => {
                         return Err(
                             "gameinfo.gi has an r_aspectratio entry this app can't edit. Delete it and try again."
@@ -177,7 +185,7 @@ fn words(line: &[u8]) -> Vec<Range<usize>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const STOCK: &str = "\"GameInfo\"\r\n{\r\n\tgame \"x\"\r\n\r\nConVars\r\n\t{\t \r\n\t\t\"rate\"\r\n\t\t{\r\n\t\t\t\"min\" \"1\"\r\n\t\t}\r\n\t\t\"fps_max\" \"400\"\r\n\t}\r\n}\r\n";
@@ -236,12 +244,13 @@ mod tests {
             "ConVars\n{\n}\nConVars\n{\n}\n",
             &block,
             &stock_with("r_aspectratio {"),
+            &stock_with("\"r_aspectratio\" \"2.1"),
         ] {
             assert!(with_value(text.as_bytes(), 2.0).is_err(), "{text}");
         }
     }
 
-    fn files(name: &str) -> Files {
+    pub(crate) fn files(name: &str) -> Files {
         let dir = std::env::temp_dir().join(format!("deadlock-fov-test-{}-{name}", std::process::id()));
         _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -289,6 +298,16 @@ mod tests {
         permissions.set_readonly(false);
         fs::set_permissions(&files.config, permissions).unwrap();
         assert!(files.load().unwrap().restored);
+        fs::remove_dir_all(files.config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_settings_folder_does_not_block_the_game_config() {
+        let files = files("blocked");
+        fs::write(files.saved.parent().unwrap(), "a file where the folder should be").unwrap();
+        assert_eq!(files.save(2.5), Ok(false));
+        let loaded = files.load().unwrap();
+        assert_eq!((loaded.value, loaded.remembered), (Some(2.5), false));
         fs::remove_dir_all(files.config.parent().unwrap()).unwrap();
     }
 

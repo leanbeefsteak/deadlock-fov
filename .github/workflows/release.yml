@@ -11,14 +11,19 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false # the build runs other people's code, so keep the repo key away from it
       - run: rustup update stable
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      # The release already exists if the tag was made on GitHub's "New release" page.
+      - run: python third_party_licenses.py THIRD-PARTY-LICENSES.txt
+      # The release already exists if this is a re-run or the tag was made on GitHub's "New release" page.
       - run: |
-          gh release create "$GITHUB_REF_NAME" target/release/deadlock-fov.exe --generate-notes ||
-          gh release upload "$GITHUB_REF_NAME" target/release/deadlock-fov.exe
+          files="target/release/deadlock-fov.exe THIRD-PARTY-LICENSES.txt"
+          gh release create "$GITHUB_REF_NAME" $files --generate-notes ||
+          gh release upload "$GITHUB_REF_NAME" $files --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

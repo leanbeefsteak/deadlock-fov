@@ -4,7 +4,9 @@ mod config;
 
 use config::Files;
 use eframe::egui;
+use std::ffi::c_void;
 use std::ops::RangeInclusive;
+use std::ptr::null;
 use std::time::{Duration, Instant};
 
 const SAVE_DELAY: Duration = Duration::from_millis(300);
@@ -19,7 +21,25 @@ fn main() -> eframe::Result {
             .with_resizable(false),
         ..Default::default()
     };
-    eframe::run_native("Deadlock FOV", options, Box::new(|_| Ok(Box::new(App::new()))))
+    let result = eframe::run_native("Deadlock FOV", options, Box::new(|_| Ok(Box::new(App::new()))));
+    if let Err(error) = &result {
+        show_error(&format!(
+            "Deadlock FOV couldn't open its window.\n\n{error}\n\nUpdating your graphics driver may help."
+        ));
+    }
+    result
+}
+
+/// A plain Windows message box, for when our own window can't open.
+fn show_error(text: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(window: *const c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
+    }
+    const ERROR_ICON: u32 = 0x10;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: both strings end in a zero and outlive the call; a null window means no owner.
+    unsafe { MessageBoxW(null(), wide(text).as_ptr(), wide("Deadlock FOV").as_ptr(), ERROR_ICON) };
 }
 
 struct App {
@@ -37,14 +57,16 @@ impl App {
                 files: Some(files),
                 value: loaded.value,
                 unsaved_since: None,
-                status: match loaded.value {
-                    Some(_) if loaded.restored => {
-                        "An update had removed your FOV. It's back; restart Deadlock if it's open."
-                    }
-                    Some(_) => "Loaded from your game config.",
-                    None => "No custom FOV set. Move the slider or type a number.",
-                }
-                .into(),
+                status: with_warning(
+                    match loaded.value {
+                        Some(_) if loaded.restored => {
+                            "An update had removed your FOV. It's back; restart Deadlock if it's open."
+                        }
+                        Some(_) => "Loaded from your game config.",
+                        None => "No custom FOV set. Move the slider or type a number.",
+                    },
+                    loaded.remembered,
+                ),
             },
             Err(error) => Self {
                 files: None,
@@ -62,7 +84,7 @@ impl App {
         };
         let result = files.save(value);
         self.status = match &result {
-            Ok(()) => "Saved. Restart Deadlock to see it.".into(),
+            Ok(remembered) => with_warning("Saved. Restart Deadlock to see it.", *remembered),
             Err(error) => format!("Not saved. {error}"),
         };
         result.is_ok()
@@ -81,14 +103,8 @@ impl App {
             ctx.request_repaint_after(SAVE_DELAY - since.elapsed());
         }
     }
-}
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.autosave(ctx); // runs even while minimised
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn show(&mut self, ui: &mut egui::Ui) {
         let monitor = ui.input(|i| i.viewport().monitor_size).filter(|size| size.x > size.y);
         let normal = monitor.map_or(16.0 / 9.0, |size| f64::from(size.x / size.y));
         let normal = (normal * 100.0).round() / 100.0;
@@ -104,16 +120,15 @@ impl eframe::App for App {
                     return;
                 }
                 let before = value;
-                let mut slider_label = None;
-                ui.columns(2, |columns| {
-                    columns[0].vertical_centered(|ui| {
+                let fov_label = ui.columns(2, |columns| {
+                    let fov = columns[0].vertical_centered(|ui| {
                         let label = ui.label("FOV in degrees (estimate)");
                         // Rounded to what is shown, so clicking in and out without typing changes nothing.
                         let mut degrees = to_degrees(value).round();
                         if number_box(ui, &mut degrees, DEGREES, 0).labelled_by(label.id).changed() {
                             value = from_degrees(degrees.clamp(*DEGREES.start(), *DEGREES.end()));
                         }
-                        slider_label = Some(label.id);
+                        label.id
                     });
                     columns[1].vertical_centered(|ui| {
                         let label = ui.label("Value in the game config");
@@ -122,6 +137,7 @@ impl eframe::App for App {
                             value = ratio.clamp(*RATIO.start(), *RATIO.end());
                         }
                     });
+                    fov.inner
                 });
                 ui.add_space(8.0);
 
@@ -130,10 +146,7 @@ impl eframe::App for App {
                     .step_by(0.01)
                     .show_value(false)
                     .clamping(egui::SliderClamping::Edits); // a typed value outside the range stays as it is
-                let slider = ui.add(slider);
-                if let Some(label) = slider_label {
-                    slider.labelled_by(label);
-                }
+                ui.add(slider).labelled_by(fov_label);
                 if value != before {
                     self.value = Some(value);
                     self.unsaved_since = Some(Instant::now());
@@ -146,6 +159,23 @@ impl eframe::App for App {
         });
         self.autosave(ui.ctx()); // again here, so a change made in the closing frame isn't lost
     }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.autosave(ctx); // runs even while minimised
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+fn with_warning(status: &str, remembered: bool) -> String {
+    if remembered {
+        return status.into();
+    }
+    format!("{status}\nIt couldn't be remembered, so the next game update will remove it.")
 }
 
 /// A number you can click to type into, or drag.
@@ -184,6 +214,74 @@ fn from_degrees(degrees: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
+    use egui::{Event, RawInput, ViewportCommand, ViewportEvent, ViewportId};
+
+    /// Runs one frame the way eframe does: `logic` first, then `ui`.
+    fn frame(app: &mut App, ctx: &egui::Context, input: RawInput) -> egui::FullOutput {
+        ctx.run_ui(input, |ui| {
+            app.autosave(ui.ctx());
+            app.show(ui);
+        })
+    }
+
+    #[test]
+    fn a_change_in_the_closing_frame_is_saved() {
+        let files = config::tests::files("closing");
+        let config = files.config.clone();
+        let mut app = App {
+            files: Some(files),
+            value: None,
+            unsaved_since: None,
+            status: String::new(),
+        };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tree = frame(&mut app, &ctx, RawInput::default())
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let slider = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Slider)
+            .unwrap()
+            .0;
+
+        let closing_with = |value| {
+            let mut input = RawInput::default();
+            input.events.push(Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: slider,
+                data: Some(ActionData::NumericValue(value)),
+            }));
+            input
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(ViewportEvent::Close);
+            input
+        };
+        let stays_open = |output: egui::FullOutput| {
+            output.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose)
+        };
+
+        assert!(!stays_open(frame(&mut app, &ctx, closing_with(2.4))));
+        assert!(
+            std::fs::read_to_string(&config)
+                .unwrap()
+                .contains("\"r_aspectratio\" \"2.40\"")
+        );
+
+        std::fs::remove_file(&config).unwrap(); // the save fails, so the window must stay open to say so
+        assert!(stays_open(frame(&mut app, &ctx, closing_with(2.5))));
+        assert!(app.status.starts_with("Not saved."), "{}", app.status);
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn typed_degrees_come_back_the_same_after_saving() {

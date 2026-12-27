@@ -9,7 +9,7 @@ A slider that makes your view in Deadlock wider than the in-game setting allows,
 1. Download `deadlock-fov.exe` from the [latest release](../../releases/latest).
 2. Put it anywhere you like and double-click it. There is nothing else to install.
 
-It runs on 64-bit Windows. The exe isn't signed, so Windows may say it "protected your PC". If you trust it, choose **More info**, then **Run anyway**. You can also build it yourself (see below).
+It runs on 64-bit Windows. The exe isn't signed, so Windows may say it "protected your PC". If you trust it, choose **More info**, then **Run anyway**. You can also build it yourself (see below). `THIRD-PARTY-LICENSES.txt` on the same page lists the free software inside the app; you don't need it to run anything.
 
 ## Use
 
@@ -17,7 +17,7 @@ It runs on 64-bit Windows. The exe isn't signed, so Windows may say it "protecte
 - Restart Deadlock to see the change.
 - **After a game update, open the app once.** Updates can wipe the setting, and opening the app puts it back.
 
-The app finds Deadlock through Steam. If it can't, drag the game's `gameinfo.gi` file onto `deadlock-fov.exe`. The file is in `Deadlock\game\citadel`.
+The app finds Deadlock through Steam. If it can't, drag the game's `gameinfo.gi` file onto `deadlock-fov.exe`. The file is in `Deadlock\game\citadel`. The app doesn't remember where it was, so drag it again after each game update.
 
 ## What it changes
 

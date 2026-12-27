@@ -4,7 +4,7 @@ mod config;
 mod look;
 mod win32;
 
-use config::Files;
+use config::{Files, Loaded};
 use eframe::egui;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -57,11 +57,16 @@ impl App {
     /// Uses the given gameinfo.gi, or finds it through Steam.
     fn new(config: Option<PathBuf>) -> Self {
         let chosen = config.is_some();
-        match Files::find(config).and_then(|files| files.load().map(|loaded| (files, loaded))) {
+        let opened = Files::find(config).and_then(|files| files.load().map(|loaded| (files, loaded)));
+        if chosen && let Ok((files, _)) = &opened {
+            files.remember_location();
+        }
+        Self::showing(opened)
+    }
+
+    fn showing(opened: Result<(Files, Loaded), String>) -> Self {
+        match opened {
             Ok((files, loaded)) => {
-                if chosen {
-                    files.remember_location();
-                }
                 let status = match loaded.value {
                     Some(_) if loaded.restored => &written("An update had removed your FOV. It's back."),
                     Some(_) => "Loaded from your game config.",
@@ -97,6 +102,22 @@ impl App {
         };
         self.problem = result != Ok(true);
         result.is_ok()
+    }
+
+    /// Opening the app again only brings this window forward, so look then whether an update wiped the value.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        let came_forward = ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true)));
+        if !came_forward || self.problem || self.unsaved_since.is_some() {
+            return; // an error stays visible, and an unsaved change goes first
+        }
+        let Some(files) = self.files.take() else { return };
+        let loaded = files.load();
+        let shown = |value: Option<f64>| value.map(|value| round_to(value, 2));
+        if matches!(&loaded, Ok(now) if !now.restored && shown(now.value) == shown(self.value)) {
+            self.files = Some(files); // nothing new, so the status stays too
+        } else {
+            *self = Self::showing(loaded.map(|loaded| (files, loaded)));
+        }
     }
 
     /// Saves shortly after the last change, or at once when the window is closing.
@@ -210,6 +231,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.autosave(ctx); // runs even while minimised
+        self.refresh(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
@@ -290,6 +312,7 @@ mod tests {
     fn frame(app: &mut App, ctx: &egui::Context, input: RawInput) -> egui::FullOutput {
         ctx.run_ui(input, |ui| {
             app.autosave(ui.ctx());
+            app.refresh(ui.ctx());
             app.show(ui);
         })
     }
@@ -350,6 +373,51 @@ mod tests {
         std::fs::remove_file(&config).unwrap(); // the save fails, so the window must stay open to say so
         assert!(stays_open(frame(&mut app, &ctx, closing_with(2.5))));
         assert!(app.status.starts_with("Not saved."), "{}", app.status);
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn coming_back_to_the_window_restores_a_wiped_value() {
+        let files = config::tests::files("wiped");
+        let config = files.config.clone();
+        let stock = std::fs::read_to_string(&config).unwrap();
+        let mut app = App {
+            files: Some(files),
+            value: Some(2.518), // saved as 2.52
+            unsaved_since: None,
+            status: String::new(),
+            problem: false,
+        };
+        assert!(app.save());
+        let ctx = egui::Context::default();
+        let come_back = |app: &mut App| {
+            let events = vec![Event::WindowFocused(true)];
+            frame(
+                app,
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+            );
+        };
+        come_back(&mut app);
+        assert!(app.status.starts_with("Saved."), "{}", app.status);
+
+        std::fs::write(&config, &stock).unwrap(); // wiped by an update
+        come_back(&mut app);
+        assert!(app.status.starts_with("An update had removed"), "{}", app.status);
+        assert!(
+            std::fs::read_to_string(&config)
+                .unwrap()
+                .contains("\"r_aspectratio\" \"2.52\"")
+        );
+
+        std::fs::write(&config, &stock).unwrap(); // a change that isn't saved yet wins over the old value
+        app.value = Some(2.9);
+        app.unsaved_since = Some(Instant::now());
+        come_back(&mut app);
+        assert_eq!((app.value, app.unsaved_since.is_some()), (Some(2.9), true));
         std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 

@@ -16,6 +16,8 @@ jobs:
         with:
           persist-credentials: false # the build runs other people's code, so keep the repo key away from it
       - run: rustup update stable
+      - name: Check that the tag matches the version in Cargo.toml
+        run: test "v$(cargo pkgid | sed 's/.*[#@]//')" = "$GITHUB_REF_NAME"
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - run: python third_party_licenses.py THIRD-PARTY-LICENSES.txt

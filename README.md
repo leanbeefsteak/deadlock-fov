@@ -14,14 +14,14 @@ It runs on 64-bit Windows. The exe isn't signed, so Windows may say it "protecte
 ## Use
 
 - Move the slider, or click either number and type your own. It saves by itself.
-- Restart Deadlock to see the change.
+- If Deadlock is open, restart it to see the change.
 - **After a game update, open the app once.** Updates can wipe the setting, and opening the app puts it back.
 
-The app finds Deadlock through Steam. If it can't, drag the game's `gameinfo.gi` file onto the app's window. The file is in `Deadlock\game\citadel`. The app doesn't remember where it was, so drag it again after each game update.
+The app finds Deadlock through Steam. If it can't, click **Choose file** and pick the game's `gameinfo.gi`, or drag it onto the window. It's in `Deadlock\game\citadel`. The app remembers where it was.
 
 ## What it changes
 
-It sets one line, `"r_aspectratio"`, in the `ConVars` section of `gameinfo.gi`, and touches nothing else in that file. It remembers your value in `%APPDATA%\deadlock-fov\value.txt`.
+It sets one line, `"r_aspectratio"`, in the `ConVars` section of `gameinfo.gi`, and touches nothing else in that file. It remembers your value, and the file's location if you chose it yourself, in `%APPDATA%\deadlock-fov`. To tell you when a restart is needed, it checks whether `deadlock.exe` is running.
 
 The FOV in degrees is an estimate. The other number is the exact value in the file. High values can look stretched or fisheyed.
 

@@ -17,6 +17,12 @@ pub fn number_font(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
+/// For the one thing to do on a screen.
+pub fn main_button(text: &str) -> egui::Button<'_> {
+    let text = egui::RichText::new(text).color(DEEP);
+    egui::Button::new(text).fill(LAMP).min_size(vec2(0.0, 32.0))
+}
+
 pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
     ctx.set_theme(egui::Theme::Dark);

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const TITLE: &str = "Deadlock FOV";
+const GAME: &str = "deadlock.exe";
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 /// What can be typed. The slider covers the useful part of it.
 const DEGREES: RangeInclusive<f64> = 60.0..=150.0;
@@ -58,28 +59,30 @@ struct App {
 impl App {
     /// Uses the given gameinfo.gi, or finds it through Steam.
     fn new(config: Option<PathBuf>) -> Self {
+        let chosen = config.is_some();
         match Files::find(config).and_then(|files| files.load().map(|loaded| (files, loaded))) {
-            Ok((files, loaded)) => Self {
-                files: Some(files),
-                value: loaded.value,
-                unsaved_since: None,
-                status: with_warning(
-                    match loaded.value {
-                        Some(_) if loaded.restored => {
-                            "An update had removed your FOV. It's back; restart Deadlock if it's open."
-                        }
-                        Some(_) => "Loaded from your game config.",
-                        None => "No custom FOV set. Move the slider or type a number.",
-                    },
-                    loaded.remembered,
-                ),
-                problem: !loaded.remembered,
-            },
+            Ok((files, loaded)) => {
+                if chosen {
+                    files.remember_location();
+                }
+                let status = match loaded.value {
+                    Some(_) if loaded.restored => &written("An update had removed your FOV. It's back."),
+                    Some(_) => "Loaded from your game config.",
+                    None => "No custom FOV set. Move the slider or type a number.",
+                };
+                Self {
+                    files: Some(files),
+                    value: loaded.value,
+                    unsaved_since: None,
+                    status: with_warning(status, loaded.remembered),
+                    problem: !loaded.remembered,
+                }
+            }
             Err(error) => Self {
                 files: None,
                 value: None,
                 unsaved_since: None,
-                status: format!("{error}\nClose and reopen this app to try again."),
+                status: error,
                 problem: true,
             },
         }
@@ -92,7 +95,7 @@ impl App {
         };
         let result = files.save(value);
         self.status = match &result {
-            Ok(remembered) => with_warning("Saved. Restart Deadlock to see it.", *remembered),
+            Ok(remembered) => with_warning(&written("Saved."), *remembered),
             Err(error) => format!("Not saved. {error}"),
         };
         self.problem = result != Ok(true);
@@ -180,10 +183,21 @@ impl App {
         ui.add_space(8.0);
         self.show_status(ui);
         ui.add_space(8.0);
-        ui.label("Or drag the game's gameinfo.gi file onto this window.");
+        ui.label("Close and reopen this app to try again, or choose the file yourself. It's called gameinfo.gi, in Deadlock\\game\\citadel.");
+        ui.add_space(12.0);
+        let button = ui.add(look::main_button("Choose file"));
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("You can also drag the file onto this window.")
+                .small()
+                .color(look::MUTED),
+        );
+
         let dropped = ui.input(|i| i.raw.dropped_files.first().map(|file| file.path().to_path_buf()));
-        if dropped.is_some() {
-            *self = Self::new(dropped);
+        let choose = || win32::choose_file("Choose Deadlock's gameinfo.gi", "gameinfo.gi");
+        let file = dropped.or_else(|| button.clicked().then(choose).flatten());
+        if file.is_some() {
+            *self = Self::new(file);
         }
     }
 
@@ -201,6 +215,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.show(ui);
     }
+}
+
+/// Deadlock only reads its config when it starts, so say so if it's open now.
+fn written(status: &str) -> String {
+    if win32::is_running(GAME) {
+        return format!("{status} Deadlock is open, so restart it to see the change.");
+    }
+    status.into()
 }
 
 fn with_warning(status: &str, remembered: bool) -> String {

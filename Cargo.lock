@@ -593,6 +593,7 @@ version = "1.0.0"
 dependencies = [
  "eframe",
  "steamlocate",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

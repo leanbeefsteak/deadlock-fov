@@ -1,4 +1,5 @@
 //! Reads and edits the `r_aspectratio` line in Deadlock's gameinfo.gi.
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -10,6 +11,8 @@ const DEADLOCK_APP_ID: u32 = 1422450;
 pub struct Files {
     pub config: PathBuf,
     pub saved: PathBuf,
+    /// Remembers a gameinfo.gi the user pointed to, for when Steam can't find the game.
+    pub location: PathBuf,
 }
 
 pub struct Loaded {
@@ -23,15 +26,24 @@ pub struct Loaded {
 impl Files {
     /// Uses the given gameinfo.gi (dropped onto the window or the exe), otherwise asks Steam.
     pub fn find(config: Option<PathBuf>) -> Result<Self, String> {
-        let config = match config {
-            Some(path) => path,
-            None => find_in_steam()?,
-        };
         let appdata = std::env::var_os("APPDATA").ok_or("Windows didn't say where to keep settings (APPDATA).")?;
+        let folder = Path::new(&appdata).join("deadlock-fov");
+        let location = folder.join("location.txt");
         Ok(Self {
-            config,
-            saved: Path::new(&appdata).join("deadlock-fov").join("value.txt"),
+            config: match config {
+                Some(path) if is_deadlocks(&path) => path,
+                Some(_) => return Err("That isn't Deadlock's gameinfo.gi.".into()),
+                None => steam_or_remembered(find_in_steam(), &location)?,
+            },
+            saved: folder.join("value.txt"),
+            location,
         })
+    }
+
+    pub fn remember_location(&self) {
+        // If this fails, the only cost is choosing the file again next time.
+        _ = self.location.parent().map(fs::create_dir_all);
+        _ = fs::write(&self.location, self.config.to_string_lossy().as_bytes());
     }
 
     pub fn load(&self) -> Result<Loaded, String> {
@@ -63,6 +75,22 @@ impl Files {
     fn remember(&self, value: f64) -> bool {
         _ = self.saved.parent().map(fs::create_dir_all); // if this fails, so does the write
         fs::write(&self.saved, format!("{value:.2}")).is_ok()
+    }
+}
+
+/// Other Source games have a gameinfo.gi too, but not in a folder called citadel.
+fn is_deadlocks(path: &Path) -> bool {
+    let is = |name: Option<&OsStr>, wanted| name.is_some_and(|name| name.eq_ignore_ascii_case(wanted));
+    is(path.file_name(), "gameinfo.gi") && is(path.parent().and_then(Path::file_name), "citadel")
+}
+
+fn steam_or_remembered(steam: Result<PathBuf, String>, location: &Path) -> Result<PathBuf, String> {
+    if steam.as_ref().is_ok_and(|path| path.is_file()) {
+        return steam;
+    }
+    match fs::read_to_string(location) {
+        Ok(path) if Path::new(&path).is_file() => Ok(path.into()),
+        _ => steam,
     }
 }
 
@@ -256,6 +284,7 @@ pub(crate) mod tests {
         let files = Files {
             config: dir.join("gameinfo.gi"),
             saved: dir.join("app").join("value.txt"),
+            location: dir.join("app").join("location.txt"),
         };
         fs::write(&files.config, STOCK).unwrap();
         files
@@ -308,6 +337,49 @@ pub(crate) mod tests {
         let loaded = files.load().unwrap();
         assert_eq!((loaded.value, loaded.remembered), (Some(2.5), false));
         fs::remove_dir_all(files.config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uses_the_chosen_location_only_when_steam_cannot_find_the_game() {
+        let files = files("location");
+        let not_found = || Err("no Steam".to_string());
+        assert_eq!(steam_or_remembered(not_found(), &files.location), not_found());
+
+        files.remember_location();
+        let gone = files.config.with_file_name("gone.gi");
+        assert_eq!(
+            steam_or_remembered(not_found(), &files.location).as_ref(),
+            Ok(&files.config)
+        );
+        assert_eq!(
+            steam_or_remembered(Ok(gone.clone()), &files.location).as_ref(),
+            Ok(&files.config)
+        );
+
+        let elsewhere = files.config.with_file_name("steam.gi");
+        fs::write(&elsewhere, STOCK).unwrap();
+        assert_eq!(
+            steam_or_remembered(Ok(elsewhere.clone()), &files.location),
+            Ok(elsewhere)
+        );
+
+        fs::remove_file(&files.config).unwrap(); // the game was moved again
+        assert_eq!(steam_or_remembered(Ok(gone.clone()), &files.location), Ok(gone));
+        fs::remove_dir_all(files.config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_accepts_deadlocks_own_file() {
+        assert!(is_deadlocks(Path::new(r"D:\Games\Deadlock\game\Citadel\GameInfo.gi")));
+        for path in [
+            r"D:\csgo\gameinfo.gi",
+            r"D:\citadel\gameinfo.gi.bak",
+            r"D:\citadel",
+            "gameinfo.gi",
+            "",
+        ] {
+            assert!(!is_deadlocks(Path::new(path)), "{path}");
+        }
     }
 
     #[test]

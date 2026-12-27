@@ -1,0 +1,24 @@
+# Push a tag like v1.0.0 to build the exe and attach it to a GitHub release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      # The release already exists if the tag was made on GitHub's "New release" page.
+      - run: |
+          gh release create "$GITHUB_REF_NAME" target/release/deadlock-fov.exe --generate-notes ||
+          gh release upload "$GITHUB_REF_NAME" target/release/deadlock-fov.exe

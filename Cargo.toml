@@ -1,0 +1,13 @@
+[package]
+name = "deadlock-fov"
+version = "1.0.0"
+edition = "2024"
+description = "A slider for a wider FOV in Deadlock that survives game updates"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+steamlocate = "2.1.1"
+
+[profile.release]
+strip = true

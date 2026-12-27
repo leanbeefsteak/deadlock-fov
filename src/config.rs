@@ -1,0 +1,305 @@
+//! Reads and edits the `r_aspectratio` line in Deadlock's gameinfo.gi.
+use std::fs;
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+const DEADLOCK_APP_ID: u32 = 1422450;
+
+/// The game's config file, and where we remember the value (outside the game folder, so updates can't wipe it).
+pub struct Files {
+    pub config: PathBuf,
+    pub saved: PathBuf,
+}
+
+pub struct Loaded {
+    pub value: Option<f64>,
+    /// An update had wiped the value and it was put back.
+    pub restored: bool,
+}
+
+impl Files {
+    /// Uses the path given on the command line (or dropped onto the exe), otherwise asks Steam.
+    pub fn find() -> Result<Self, String> {
+        let config = match std::env::args_os().nth(1) {
+            Some(path) => path.into(),
+            None => find_in_steam()?,
+        };
+        let appdata = std::env::var_os("APPDATA").ok_or("Windows didn't say where to keep settings (APPDATA).")?;
+        Ok(Self {
+            config,
+            saved: Path::new(&appdata).join("deadlock-fov").join("value.txt"),
+        })
+    }
+
+    pub fn load(&self) -> Result<Loaded, String> {
+        let data = fs::read(&self.config).map_err(|e| format!("Couldn't read gameinfo.gi: {e}"))?;
+        if let Some(value) = read_value(&data)? {
+            self.remember(value)?; // also remembers a value typed in by hand
+            return Ok(Loaded {
+                value: Some(value),
+                restored: false,
+            });
+        }
+        let value = fs::read(&self.saved).ok().and_then(|text| parse(&text));
+        if let Some(value) = value {
+            self.save(value)?;
+        }
+        Ok(Loaded {
+            value,
+            restored: value.is_some(),
+        })
+    }
+
+    pub fn save(&self, value: f64) -> Result<(), String> {
+        let data = fs::read(&self.config).map_err(|e| format!("Couldn't read gameinfo.gi: {e}"))?;
+        let data = with_value(&data, value)?;
+        replace_file(&self.config, &data).map_err(|e| format!("Couldn't write gameinfo.gi: {e}"))?;
+        self.remember(value)
+    }
+
+    fn remember(&self, value: f64) -> Result<(), String> {
+        let write = || {
+            fs::create_dir_all(self.saved.parent().unwrap_or(Path::new("")))?;
+            fs::write(&self.saved, format!("{value:.2}"))
+        };
+        write().map_err(|e| format!("Couldn't remember your value for the next update: {e}"))
+    }
+}
+
+fn find_in_steam() -> Result<PathBuf, String> {
+    let steam = steamlocate::locate().map_err(|e| format!("Couldn't find Steam: {e}"))?;
+    let (app, library) = steam
+        .find_app(DEADLOCK_APP_ID)
+        .map_err(|e| format!("Couldn't read your Steam library: {e}"))?
+        .ok_or("Steam doesn't have Deadlock installed. If it is, drop its gameinfo.gi file onto this app.")?;
+    Ok(library.resolve_app_dir(&app).join(r"game\citadel\gameinfo.gi"))
+}
+
+/// Writes next to the file and swaps it in, so a crash never leaves a half-written game config.
+fn replace_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("gi.fovtmp");
+    fs::write(&tmp, data)
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| _ = fs::remove_file(&tmp))
+}
+
+fn parse(text: &[u8]) -> Option<f64> {
+    let value: f64 = std::str::from_utf8(text).ok()?.trim().parse().ok()?;
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn read_value(data: &[u8]) -> Result<Option<f64>, String> {
+    Ok(scan(data)?.values.first().and_then(|range| parse(&data[range.clone()])))
+}
+
+fn with_value(data: &[u8], value: f64) -> Result<Vec<u8>, String> {
+    let scan = scan(data)?;
+    let mut out = data.to_vec();
+    if !scan.values.is_empty() {
+        for range in scan.values.into_iter().rev() {
+            out.splice(range, format!("{value:.2}").into_bytes());
+        }
+        return Ok(out);
+    }
+    let [at] = scan.convars[..] else {
+        return Err("Couldn't find the ConVars section in gameinfo.gi, so nothing was changed.".into());
+    };
+    let newline = if data[..at].ends_with(b"\r\n") { "\r\n" } else { "\n" };
+    out.splice(
+        at..at,
+        format!("\t\t\"r_aspectratio\" \"{value:.2}\"{newline}").into_bytes(),
+    );
+    Ok(out)
+}
+
+#[derive(Default)]
+struct Scan {
+    /// Where each `r_aspectratio` value sits, without its quotes.
+    values: Vec<Range<usize>>,
+    /// The start of the first line inside each ConVars block.
+    convars: Vec<usize>,
+}
+
+fn scan(data: &[u8]) -> Result<Scan, String> {
+    let mut scan = Scan::default();
+    let mut start = 0;
+    let mut expect_brace = false;
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        let end = start + line.len();
+        let words = words(line);
+        if let Some(key) = words.first().map(|r| &line[r.clone()]) {
+            if key.eq_ignore_ascii_case(b"r_aspectratio") {
+                match words.get(1) {
+                    Some(r) if &line[r.clone()] != b"{" => scan.values.push(start + r.start..start + r.end),
+                    _ => {
+                        return Err(
+                            "gameinfo.gi has an r_aspectratio entry this app can't edit. Delete it and try again."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            let brace_ends_line = words.last().is_some_and(|r| &line[r.clone()] == b"{");
+            if (key.eq_ignore_ascii_case(b"ConVars") || expect_brace) && brace_ends_line {
+                scan.convars.push(end);
+            }
+            expect_brace = key.eq_ignore_ascii_case(b"ConVars") && words.len() == 1;
+        }
+        start = end;
+    }
+    Ok(scan)
+}
+
+/// Splits a line into words, dropping quotes and anything after `//`.
+fn words(line: &[u8]) -> Vec<Range<usize>> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < line.len() && !line[i..].starts_with(b"//") {
+        if line[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let quoted = line[i] == b'"';
+        let from = i + usize::from(quoted);
+        let ends = |b: &u8| {
+            if quoted {
+                *b == b'"'
+            } else {
+                b.is_ascii_whitespace() || *b == b'"'
+            }
+        };
+        let to = line[from..].iter().position(ends).map_or(line.len(), |n| from + n);
+        words.push(from..to);
+        i = to + usize::from(quoted);
+    }
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STOCK: &str = "\"GameInfo\"\r\n{\r\n\tgame \"x\"\r\n\r\nConVars\r\n\t{\t \r\n\t\t\"rate\"\r\n\t\t{\r\n\t\t\t\"min\" \"1\"\r\n\t\t}\r\n\t\t\"fps_max\" \"400\"\r\n\t}\r\n}\r\n";
+
+    fn stock_with(line: &str) -> String {
+        STOCK.replacen("{\t \r\n", &format!("{{\t \r\n{line}\r\n"), 1)
+    }
+
+    fn edit(text: &str, value: f64) -> String {
+        String::from_utf8(with_value(text.as_bytes(), value).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn adds_one_line_with_the_files_own_line_endings() {
+        assert_eq!(edit(STOCK, 2.15), stock_with("\t\t\"r_aspectratio\" \"2.15\""));
+        let unix = STOCK.replace("\r\n", "\n");
+        assert_eq!(
+            edit(&unix, 2.15),
+            stock_with("\t\t\"r_aspectratio\" \"2.15\"").replace("\r\n", "\n")
+        );
+        assert_eq!(
+            edit("\"ConVars\" {\n}\n", 2.0),
+            "\"ConVars\" {\n\t\t\"r_aspectratio\" \"2.00\"\n}\n"
+        );
+    }
+
+    #[test]
+    fn replaces_only_the_value() {
+        for (before, after) in [
+            ("\t\t\"r_aspectratio\" \"2.1\"", "\t\t\"r_aspectratio\" \"2.50\""),
+            (
+                "\"r_aspectratio\"\t\"2.1\" // mine",
+                "\"r_aspectratio\"\t\"2.50\" // mine",
+            ),
+            ("\"r_aspectratio\" \"\"", "\"r_aspectratio\" \"2.50\""),
+            ("\"r_aspectratio\" \"-1\"", "\"r_aspectratio\" \"2.50\""),
+            ("r_aspectratio 2.1", "r_aspectratio 2.50"),
+        ] {
+            assert_eq!(edit(&stock_with(before), 2.5), stock_with(after));
+        }
+    }
+
+    #[test]
+    fn ignores_a_commented_out_line() {
+        let text = stock_with("\t\t// \"r_aspectratio\" \"2.1\"");
+        assert_eq!(read_value(text.as_bytes()), Ok(None));
+        assert_eq!(edit(&text, 2.5).matches("\"2.50\"").count(), 1);
+    }
+
+    #[test]
+    fn refuses_files_it_does_not_understand() {
+        let block = stock_with("\"r_aspectratio\"\r\n{\r\n\"default\" \"2\"\r\n}");
+        for text in [
+            "",
+            "no such block\r\n",
+            "ConVars\n{\n}\nConVars\n{\n}\n",
+            &block,
+            &stock_with("r_aspectratio {"),
+        ] {
+            assert!(with_value(text.as_bytes(), 2.0).is_err(), "{text}");
+        }
+    }
+
+    fn files(name: &str) -> Files {
+        let dir = std::env::temp_dir().join(format!("deadlock-fov-test-{}-{name}", std::process::id()));
+        _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let files = Files {
+            config: dir.join("gameinfo.gi"),
+            saved: dir.join("app").join("value.txt"),
+        };
+        fs::write(&files.config, STOCK).unwrap();
+        files
+    }
+
+    #[test]
+    fn puts_the_value_back_after_an_update() {
+        let files = files("restore");
+        assert_eq!(files.load().unwrap().value, None);
+        assert_eq!(fs::read_to_string(&files.config).unwrap(), STOCK); // opening alone changes nothing
+
+        files.save(2.5).unwrap();
+        let loaded = files.load().unwrap();
+        assert_eq!((loaded.value, loaded.restored), (Some(2.5), false));
+
+        fs::write(&files.config, stock_with("\"r_aspectratio\" \"3.50\"")).unwrap(); // typed in by hand
+        assert_eq!(files.load().unwrap().value, Some(3.5));
+        fs::write(&files.config, STOCK).unwrap(); // wiped by an update
+        let loaded = files.load().unwrap();
+        assert_eq!((loaded.value, loaded.restored), (Some(3.5), true));
+        assert_eq!(read_value(&fs::read(&files.config).unwrap()), Ok(Some(3.5)));
+        fs::remove_dir_all(files.config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn a_failed_restore_keeps_the_saved_value() {
+        let files = files("locked");
+        files.save(2.5).unwrap();
+        fs::write(&files.config, STOCK).unwrap();
+        let mut permissions = fs::metadata(&files.config).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&files.config, permissions.clone()).unwrap();
+
+        assert!(files.load().is_err());
+        assert_eq!(fs::read_to_string(&files.saved).unwrap(), "2.50");
+        assert_eq!(fs::read_dir(files.config.parent().unwrap()).unwrap().count(), 2); // no temp file left behind
+
+        permissions.set_readonly(false);
+        fs::set_permissions(&files.config, permissions).unwrap();
+        assert!(files.load().unwrap().restored);
+        fs::remove_dir_all(files.config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_saved_value_counts_as_none() {
+        let files = files("damaged");
+        fs::create_dir_all(files.saved.parent().unwrap()).unwrap();
+        for text in ["", "abc", "NaN", "inf", "-2", "0"] {
+            fs::write(&files.saved, text).unwrap();
+            assert_eq!(files.load().unwrap().value, None, "{text}");
+        }
+        fs::remove_dir_all(files.config.parent().unwrap()).unwrap();
+    }
+}

@@ -2,7 +2,7 @@
 
 A slider that makes your view in Deadlock wider than the in-game setting allows, and puts it back after game updates.
 
-![The app: a slider with the FOV in degrees and the config value above it](screenshot.png)
+![The app: the FOV in degrees, a picture of how wide that view is, and a slider](screenshot.png)
 
 ## Install
 
@@ -17,7 +17,7 @@ It runs on 64-bit Windows. The exe isn't signed, so Windows may say it "protecte
 - Restart Deadlock to see the change.
 - **After a game update, open the app once.** Updates can wipe the setting, and opening the app puts it back.
 
-The app finds Deadlock through Steam. If it can't, drag the game's `gameinfo.gi` file onto `deadlock-fov.exe`. The file is in `Deadlock\game\citadel`. The app doesn't remember where it was, so drag it again after each game update.
+The app finds Deadlock through Steam. If it can't, drag the game's `gameinfo.gi` file onto the app's window. The file is in `Deadlock\game\citadel`. The app doesn't remember where it was, so drag it again after each game update.
 
 ## What it changes
 

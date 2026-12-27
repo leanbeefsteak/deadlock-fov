@@ -5,7 +5,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 const DEADLOCK_APP_ID: u32 = 1422450;
-const DROP_HINT: &str = "If Deadlock is installed, drag its gameinfo.gi file onto this app.";
 
 /// The game's config file, and where we remember the value (outside the game folder, so updates can't wipe it).
 pub struct Files {
@@ -22,10 +21,10 @@ pub struct Loaded {
 }
 
 impl Files {
-    /// Uses the path given on the command line (or dropped onto the exe), otherwise asks Steam.
-    pub fn find() -> Result<Self, String> {
-        let config = match std::env::args_os().nth(1) {
-            Some(path) => path.into(),
+    /// Uses the given gameinfo.gi (dropped onto the window or the exe), otherwise asks Steam.
+    pub fn find(config: Option<PathBuf>) -> Result<Self, String> {
+        let config = match config {
+            Some(path) => path,
             None => find_in_steam()?,
         };
         let appdata = std::env::var_os("APPDATA").ok_or("Windows didn't say where to keep settings (APPDATA).")?;
@@ -68,11 +67,11 @@ impl Files {
 }
 
 fn find_in_steam() -> Result<PathBuf, String> {
-    let steam = steamlocate::locate().map_err(|e| format!("Couldn't find Steam: {e}\n{DROP_HINT}"))?;
+    let steam = steamlocate::locate().map_err(|e| format!("Couldn't find Steam: {e}"))?;
     let (app, library) = steam
         .find_app(DEADLOCK_APP_ID)
-        .map_err(|e| format!("Couldn't read your Steam library: {e}\n{DROP_HINT}"))?
-        .ok_or_else(|| format!("Steam doesn't list Deadlock as installed.\n{DROP_HINT}"))?;
+        .map_err(|e| format!("Couldn't read your Steam library: {e}"))?
+        .ok_or("Steam doesn't list Deadlock as installed.")?;
     Ok(library.resolve_app_dir(&app).join(r"game\citadel\gameinfo.gi"))
 }
 

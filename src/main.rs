@@ -1,45 +1,48 @@
 #![windows_subsystem = "windows"] // no console window behind the app
 
 mod config;
+mod look;
+mod win32;
 
 use config::Files;
 use eframe::egui;
-use std::ffi::c_void;
 use std::ops::RangeInclusive;
-use std::ptr::null;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+const TITLE: &str = "Deadlock FOV";
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 /// What can be typed. The slider covers the useful part of it.
 const DEGREES: RangeInclusive<f64> = 60.0..=150.0;
 const RATIO: RangeInclusive<f64> = 1.0..=7.0;
 
 fn main() -> eframe::Result {
+    if !win32::is_only_copy(TITLE) {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 190.0])
-            .with_resizable(false),
+            .with_inner_size([480.0, 316.0])
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_icon(look::icon()),
         ..Default::default()
     };
-    let result = eframe::run_native("Deadlock FOV", options, Box::new(|_| Ok(Box::new(App::new()))));
+    let result = eframe::run_native(
+        TITLE,
+        options,
+        Box::new(|creation| {
+            look::apply(&creation.egui_ctx);
+            Ok(Box::new(App::new(std::env::args_os().nth(1).map(PathBuf::from))))
+        }),
+    );
     if let Err(error) = &result {
-        show_error(&format!(
-            "Deadlock FOV couldn't open its window.\n\n{error}\n\nUpdating your graphics driver may help."
-        ));
+        win32::show_error(
+            TITLE,
+            &format!("Deadlock FOV couldn't open its window.\n\n{error}\n\nUpdating your graphics driver may help."),
+        );
     }
     result
-}
-
-/// A plain Windows message box, for when our own window can't open.
-fn show_error(text: &str) {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn MessageBoxW(window: *const c_void, text: *const u16, title: *const u16, kind: u32) -> i32;
-    }
-    const ERROR_ICON: u32 = 0x10;
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    // SAFETY: both strings end in a zero and outlive the call; a null window means no owner.
-    unsafe { MessageBoxW(null(), wide(text).as_ptr(), wide("Deadlock FOV").as_ptr(), ERROR_ICON) };
 }
 
 struct App {
@@ -48,11 +51,14 @@ struct App {
     value: Option<f64>,
     unsaved_since: Option<Instant>,
     status: String,
+    /// The status is something that went wrong.
+    problem: bool,
 }
 
 impl App {
-    fn new() -> Self {
-        match Files::find().and_then(|files| files.load().map(|loaded| (files, loaded))) {
+    /// Uses the given gameinfo.gi, or finds it through Steam.
+    fn new(config: Option<PathBuf>) -> Self {
+        match Files::find(config).and_then(|files| files.load().map(|loaded| (files, loaded))) {
             Ok((files, loaded)) => Self {
                 files: Some(files),
                 value: loaded.value,
@@ -67,12 +73,14 @@ impl App {
                     },
                     loaded.remembered,
                 ),
+                problem: !loaded.remembered,
             },
             Err(error) => Self {
                 files: None,
                 value: None,
                 unsaved_since: None,
                 status: format!("{error}\nClose and reopen this app to try again."),
+                problem: true,
             },
         }
     }
@@ -87,6 +95,7 @@ impl App {
             Ok(remembered) => with_warning("Saved. Restart Deadlock to see it.", *remembered),
             Err(error) => format!("Not saved. {error}"),
         };
+        self.problem = result != Ok(true);
         result.is_ok()
     }
 
@@ -110,54 +119,77 @@ impl App {
         let normal = (normal * 100.0).round() / 100.0;
         let mut value = self.value.unwrap_or(normal);
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(8.0);
-                if self.files.is_none() {
-                    ui.heading("Deadlock FOV");
-                    ui.add_space(8.0);
-                    ui.label(&self.status);
-                    return;
-                }
-                let before = value;
-                let fov_label = ui.columns(2, |columns| {
-                    let fov = columns[0].vertical_centered(|ui| {
-                        let label = ui.label("FOV in degrees (estimate)");
-                        // Rounded to what is shown, so clicking in and out without typing changes nothing.
-                        let mut degrees = to_degrees(value).round();
-                        if number_box(ui, &mut degrees, DEGREES, 0).labelled_by(label.id).changed() {
-                            value = from_degrees(degrees.clamp(*DEGREES.start(), *DEGREES.end()));
-                        }
-                        label.id
-                    });
-                    columns[1].vertical_centered(|ui| {
-                        let label = ui.label("Value in the game config");
-                        let mut ratio = round_to(value, 2);
-                        if number_box(ui, &mut ratio, RATIO, 2).labelled_by(label.id).changed() {
-                            value = ratio.clamp(*RATIO.start(), *RATIO.end());
-                        }
-                    });
-                    fov.inner
+        let panel = egui::Frame::central_panel(ui.style()).inner_margin(20.0);
+        egui::CentralPanel::default().frame(panel).show(ui, |ui| {
+            if self.files.is_none() {
+                self.show_startup_problem(ui);
+                return;
+            }
+            let before = value;
+            let fov_label = ui.horizontal_top(|ui| {
+                let numbers = ui.vertical(|ui| {
+                    ui.set_width(170.0);
+                    let fov_label = ui.colored_label(look::MUTED, "Field of view");
+                    // Rounded to what is shown, so clicking in and out without typing changes nothing.
+                    let mut degrees = to_degrees(value).round();
+                    if number_box(ui, &mut degrees, DEGREES, 0, "°", 44.0)
+                        .labelled_by(fov_label.id)
+                        .changed()
+                    {
+                        value = from_degrees(degrees.clamp(*DEGREES.start(), *DEGREES.end()));
+                    }
+                    ui.add_space(10.0);
+                    let label = ui.colored_label(look::MUTED, "Config value");
+                    let mut ratio = round_to(value, 2);
+                    if number_box(ui, &mut ratio, RATIO, 2, "", 22.0)
+                        .labelled_by(label.id)
+                        .changed()
+                    {
+                        value = ratio.clamp(*RATIO.start(), *RATIO.end());
+                    }
+                    fov_label.id
                 });
-                ui.add_space(8.0);
-
-                ui.spacing_mut().slider_width = ui.available_width();
-                let slider = egui::Slider::new(&mut value, normal..=normal * 1.7)
-                    .step_by(0.01)
-                    .show_value(false)
-                    .clamping(egui::SliderClamping::Edits); // a typed value outside the range stays as it is
-                ui.add(slider).labelled_by(fov_label);
-                if value != before {
-                    self.value = Some(value);
-                    self.unsaved_since = Some(Instant::now());
-                }
-                ui.small("Click a number to type your own: 60 to 150 degrees, or a value from 1 to 7.");
-                ui.small("The degrees assume the in-game Camera FOV is 90.");
-                ui.add_space(8.0);
-                ui.label(&self.status);
+                let size = egui::vec2(ui.available_width(), 150.0);
+                look::view_wedge(ui, to_degrees(value), to_degrees(normal), size);
+                numbers.inner
             });
+            ui.add_space(12.0);
+
+            ui.spacing_mut().slider_width = ui.available_width();
+            let slider = egui::Slider::new(&mut value, normal..=normal * 1.7)
+                .step_by(0.01)
+                .show_value(false)
+                .clamping(egui::SliderClamping::Edits); // a typed value outside the range stays as it is
+            ui.add(slider).labelled_by(fov_label.inner);
+            if value != before {
+                self.value = Some(value);
+                self.unsaved_since = Some(Instant::now());
+            }
+            ui.add_space(8.0);
+            self.show_status(ui);
+            ui.add_space(4.0);
+            let help = "Click a number to type it. Dashed lines show the normal view. \
+                        Degrees are an estimate, with the in-game Camera FOV at 90.";
+            ui.label(egui::RichText::new(help).small().color(look::MUTED));
         });
         self.autosave(ui.ctx()); // again here, so a change made in the closing frame isn't lost
+    }
+
+    fn show_startup_problem(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Can't reach the game's config").size(20.0));
+        ui.add_space(8.0);
+        self.show_status(ui);
+        ui.add_space(8.0);
+        ui.label("Or drag the game's gameinfo.gi file onto this window.");
+        let dropped = ui.input(|i| i.raw.dropped_files.first().map(|file| file.path().to_path_buf()));
+        if dropped.is_some() {
+            *self = Self::new(dropped);
+        }
+    }
+
+    fn show_status(&self, ui: &mut egui::Ui) {
+        let text = egui::RichText::new(&self.status);
+        ui.label(if self.problem { text.color(look::PROBLEM) } else { text });
     }
 }
 
@@ -179,16 +211,31 @@ fn with_warning(status: &str, remembered: bool) -> String {
 }
 
 /// A number you can click to type into, or drag.
-fn number_box(ui: &mut egui::Ui, value: &mut f64, range: RangeInclusive<f64>, decimals: usize) -> egui::Response {
-    ui.style_mut().drag_value_text_style = egui::TextStyle::Heading;
-    ui.add(
-        egui::DragValue::new(value)
-            .range(range.clone())
-            .clamp_existing_to_range(false)
-            .speed(0.1_f64.powi(decimals as i32))
-            .fixed_decimals(decimals)
-            .custom_parser(move |text| parse_typed(text, &range, decimals)),
-    )
+fn number_box(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    decimals: usize,
+    suffix: &str,
+    size: f32,
+) -> egui::Response {
+    let hint = format!("Click to type, {} to {}", range.start(), range.end());
+    let number = egui::DragValue::new(value)
+        .range(range.clone())
+        .clamp_existing_to_range(false)
+        .speed(0.1_f64.powi(decimals as i32))
+        .fixed_decimals(decimals)
+        .suffix(egui::RichText::new(suffix).font(look::number_font(size)))
+        .min_size(egui::vec2(size * 2.8, size * 1.3))
+        .custom_parser(move |text| parse_typed(text, &range, decimals));
+    ui.scope(|ui| {
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Heading, look::number_font(size));
+        ui.style_mut().drag_value_text_style = egui::TextStyle::Heading;
+        ui.add(number).on_hover_text(hint)
+    })
+    .inner
 }
 
 /// None for anything outside the range, so half-typed numbers (the "1" of "110") are never saved.
@@ -234,6 +281,7 @@ mod tests {
             value: None,
             unsaved_since: None,
             status: String::new(),
+            problem: false,
         };
         let ctx = egui::Context::default();
         ctx.enable_accesskit();

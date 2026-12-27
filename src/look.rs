@@ -116,8 +116,8 @@ pub fn icon() -> egui::IconData {
     let mut rgba = Vec::new();
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let from_eye = vec2(x as f32 - 31.5, 56.0 - y as f32);
-            let lit = from_eye.y > 0.0 && from_eye.length() < 50.0 && from_eye.x.abs() < from_eye.y * 1.1;
+            let from_eye = vec2(x as f32 - 31.5, 50.5 - y as f32);
+            let lit = from_eye.y > 0.0 && from_eye.length() < 37.0 && from_eye.x.abs() < from_eye.y * 1.1;
             rgba.extend(if lit { LAMP } else { DEEP }.to_array());
         }
     }
@@ -125,5 +125,19 @@ pub fn icon() -> egui::IconData {
         rgba,
         width: SIZE,
         height: SIZE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_icon_is_not_cut_off() {
+        let icon = icon();
+        let size = icon.width as usize;
+        let lit = |x: usize, y: usize| icon.rgba[(y * size + x) * 4..][..4] == LAMP.to_array();
+        assert!(lit(size / 2, size / 2));
+        assert!((0..size).all(|i| !lit(i, 0) && !lit(i, size - 1) && !lit(0, i) && !lit(size - 1, i)));
     }
 }

@@ -13,9 +13,6 @@ use std::time::{Duration, Instant};
 const TITLE: &str = "Deadlock FOV";
 const GAME: &str = "deadlock.exe";
 const SAVE_DELAY: Duration = Duration::from_millis(300);
-/// What can be typed. The slider covers the useful part of it.
-const DEGREES: RangeInclusive<f64> = 60.0..=150.0;
-const RATIO: RangeInclusive<f64> = 1.0..=7.0;
 
 fn main() -> eframe::Result {
     if !win32::is_only_copy(TITLE) {
@@ -119,7 +116,8 @@ impl App {
     fn show(&mut self, ui: &mut egui::Ui) {
         let monitor = ui.input(|i| i.viewport().monitor_size).filter(|size| size.x > size.y);
         let normal = monitor.map_or(16.0 / 9.0, |size| f64::from(size.x / size.y));
-        let normal = (normal * 100.0).round() / 100.0;
+        let normal = round_to(normal, 2);
+        let widest = round_to(normal * 1.6875, 2); // 3.00 on a 16:9 screen
         let mut value = self.value.unwrap_or(normal);
 
         let panel = egui::Frame::central_panel(ui.style()).inner_margin(20.0);
@@ -135,20 +133,21 @@ impl App {
                     let fov_label = ui.colored_label(look::MUTED, "Field of view");
                     // Rounded to what is shown, so clicking in and out without typing changes nothing.
                     let mut degrees = to_degrees(value).round();
-                    if number_box(ui, &mut degrees, DEGREES, 0, "°", 44.0)
+                    let limits = to_degrees(normal).round()..=to_degrees(widest).round();
+                    if number_box(ui, &mut degrees, limits, 0, "°", 44.0)
                         .labelled_by(fov_label.id)
                         .changed()
                     {
-                        value = from_degrees(degrees.clamp(*DEGREES.start(), *DEGREES.end()));
+                        value = from_degrees(degrees).clamp(normal, widest);
                     }
                     ui.add_space(10.0);
                     let label = ui.colored_label(look::MUTED, "Config value");
                     let mut ratio = round_to(value, 2);
-                    if number_box(ui, &mut ratio, RATIO, 2, "", 22.0)
+                    if number_box(ui, &mut ratio, normal..=widest, 2, "", 22.0)
                         .labelled_by(label.id)
                         .changed()
                     {
-                        value = ratio.clamp(*RATIO.start(), *RATIO.end());
+                        value = ratio.clamp(normal, widest);
                     }
                     fov_label.id
                 });
@@ -159,14 +158,15 @@ impl App {
             ui.add_space(12.0);
 
             ui.spacing_mut().slider_width = ui.available_width();
-            let slider = egui::Slider::new(&mut value, normal..=normal * 1.7)
+            let slider = egui::Slider::new(&mut value, normal..=widest)
                 .step_by(0.01)
                 .show_value(false)
-                .clamping(egui::SliderClamping::Edits); // a typed value outside the range stays as it is
+                .clamping(egui::SliderClamping::Edits); // a wider value already in the file stays as it is
             ui.add(slider).labelled_by(fov_label.inner);
             if value != before {
                 self.value = Some(value);
                 self.unsaved_since = Some(Instant::now());
+                ui.ctx().request_discard("a number was drawn before the change"); // so they always match
             }
             ui.add_space(8.0);
             self.show_status(ui);
@@ -354,11 +354,63 @@ mod tests {
     }
 
     #[test]
+    fn both_numbers_move_together_and_stop_at_the_same_point() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        // What the FOV and config boxes show, and where they are.
+        let shown = |app: &mut App, events| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 316.0))),
+                events,
+                ..Default::default()
+            };
+            let tree = frame(app, &ctx, input).platform_output.accesskit_update.unwrap();
+            let mut boxes: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::SpinButton)
+                .map(|(_, node)| (node.bounds().unwrap(), node.numeric_value().unwrap()))
+                .collect();
+            boxes.sort_by(|a, b| a.0.y0.total_cmp(&b.0.y0));
+            boxes
+        };
+        for dragged in [0, 1] {
+            let mut app = App {
+                files: Some(config::tests::files("together")),
+                value: Some(2.0),
+                unsaved_since: None,
+                status: String::new(),
+                problem: false,
+            };
+            let folder = app.files.as_ref().unwrap().config.parent().unwrap().to_path_buf();
+            let at = shown(&mut app, vec![])[dragged].0;
+            let mut at = egui::pos2(at.x0 as f32 + 10.0, at.y0 as f32 + 10.0);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            shown(&mut app, vec![Event::PointerMoved(at)]);
+            shown(&mut app, vec![button(at, true)]);
+            let mut last = (0.0, 0.0);
+            for _ in 0..40 {
+                at.x += 7.0;
+                let boxes = shown(&mut app, vec![Event::PointerMoved(at)]);
+                last = (boxes[0].1, boxes[1].1);
+                assert_eq!(to_degrees(last.1).round(), last.0, "config value {}", last.1);
+            }
+            assert_eq!(last, (119.0, 3.0));
+            shown(&mut app, vec![button(at, false)]);
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[test]
     fn typed_degrees_come_back_the_same_after_saving() {
         for degrees in 60..=150 {
             let saved = round_to(from_degrees(degrees.into()), 2);
             assert_eq!(to_degrees(saved).round(), degrees.into());
-            assert!(RATIO.contains(&saved));
         }
         assert_eq!(round_to(from_degrees(90.0), 2), 1.78);
     }
@@ -366,10 +418,10 @@ mod tests {
     #[test]
     fn ignores_half_typed_and_out_of_range_numbers() {
         for text in ["", "1", "11", "300", "-90", "abc", "NaN", "inf"] {
-            assert_eq!(parse_typed(text, &DEGREES, 0), None, "{text}");
+            assert_eq!(parse_typed(text, &(90.0..=119.0), 0), None, "{text}");
         }
-        assert_eq!(parse_typed(" 110 ", &DEGREES, 0), Some(110.0));
-        assert_eq!(parse_typed("2,157", &RATIO, 2), Some(2.16));
-        assert_eq!(parse_typed("0", &RATIO, 2), None);
+        assert_eq!(parse_typed(" 110 ", &(90.0..=119.0), 0), Some(110.0));
+        assert_eq!(parse_typed("2,157", &(1.78..=3.0), 2), Some(2.16));
+        assert_eq!(parse_typed("0", &(1.78..=3.0), 2), None);
     }
 }

@@ -18,7 +18,7 @@ jobs:
       - run: rustup update stable
       - name: Check that the tag matches the version in Cargo.toml
         run: test "v$(cargo pkgid | sed 's/.*[#@]//')" = "$GITHUB_REF_NAME"
-      - run: cargo test --release --locked
+      - run: cargo test --locked
       - run: cargo build --release --locked
       - run: python third_party_licenses.py THIRD-PARTY-LICENSES.txt
       # The release already exists if this is a re-run or the tag was made on GitHub's "New release" page.

@@ -107,16 +107,20 @@ impl App {
     /// Opening the app again only brings this window forward, so look then whether an update wiped the value.
     fn refresh(&mut self, ctx: &egui::Context) {
         let came_forward = ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true)));
-        if !came_forward || self.problem || self.unsaved_since.is_some() {
-            return; // an error stays visible, and an unsaved change goes first
+        if !came_forward || self.unsaved_since.is_some() {
+            return; // an unsaved change goes first
         }
         let Some(files) = self.files.take() else { return };
         let loaded = files.load();
         let shown = |value: Option<f64>| value.map(|value| round_to(value, 2));
-        if matches!(&loaded, Ok(now) if !now.restored && shown(now.value) == shown(self.value)) {
-            self.files = Some(files); // nothing new, so the status stays too
-        } else {
-            *self = Self::showing(loaded.map(|loaded| (files, loaded)));
+        let same = matches!(&loaded, Ok(now) if !now.restored && shown(now.value) == shown(self.value));
+        match (same, self.problem) {
+            (true, false) => self.files = Some(files), // nothing new, so the status stays too
+            (false, true) => {
+                self.files = Some(files);
+                self.save(); // the last change never reached the file, so try again
+            }
+            _ => *self = Self::showing(loaded.map(|loaded| (files, loaded))),
         }
     }
 
@@ -134,10 +138,9 @@ impl App {
         }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui) {
-        let monitor = ui.input(|i| i.viewport().monitor_size).filter(|size| size.x > size.y);
-        let normal = monitor.map_or(16.0 / 9.0, |size| f64::from(size.x / size.y));
-        let normal = round_to(normal, 2);
+    /// `screen` is the width of the game's screen divided by its height.
+    fn show(&mut self, ui: &mut egui::Ui, screen: f64) {
+        let normal = round_to(screen, 2);
         let widest = round_to(normal * 1.6875, 2); // 3.00 on a 16:9 screen
         let mut value = self.value.unwrap_or(normal);
 
@@ -192,8 +195,11 @@ impl App {
             ui.add_space(8.0);
             self.show_status(ui);
             ui.add_space(4.0);
-            let help = "Click a number to type it. Dashed lines show the normal view. \
-                        Degrees are an estimate, with the in-game Camera FOV at 90.";
+            let help = format!(
+                "Click a number to type it, up to {:.0}° or {widest:.2}. Dashed lines show the normal view. \
+                 Degrees are an estimate, with the in-game Camera FOV at 90.",
+                to_degrees(widest)
+            );
             ui.label(egui::RichText::new(help).small().color(look::MUTED));
         });
         self.autosave(ui.ctx()); // again here, so a change made in the closing frame isn't lost
@@ -235,7 +241,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        self.show(ui);
+        // The game fills the main screen, whichever screen this window is on.
+        self.show(ui, win32::main_screen_ratio().unwrap_or(16.0 / 9.0));
     }
 }
 
@@ -310,11 +317,13 @@ mod tests {
 
     /// Runs one frame the way eframe does: `logic` first, then `ui`.
     fn frame(app: &mut App, ctx: &egui::Context, input: RawInput) -> egui::FullOutput {
-        ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             app.autosave(ui.ctx());
             app.refresh(ui.ctx());
-            app.show(ui);
-        })
+            app.show(ui, 16.0 / 9.0);
+        });
+        output.textures_delta.clear(); // nothing is drawn here, and egui checks that this isn't forgotten
+        output
     }
 
     #[test]
@@ -418,6 +427,24 @@ mod tests {
         app.unsaved_since = Some(Instant::now());
         come_back(&mut app);
         assert_eq!((app.value, app.unsaved_since.is_some()), (Some(2.9), true));
+
+        std::fs::remove_file(&config).unwrap();
+        assert!(!app.save());
+        std::fs::write(&config, &stock).unwrap(); // the cause of the error is gone
+        come_back(&mut app);
+        assert!(app.status.starts_with("Saved."), "{}", app.status);
+        assert!(
+            std::fs::read_to_string(&config)
+                .unwrap()
+                .contains("\"r_aspectratio\" \"2.90\"")
+        );
+
+        // Only remembering failed: the game's file is fine, so it isn't written again.
+        let written = || std::fs::metadata(&config).unwrap().modified().unwrap();
+        let before = written();
+        app.problem = true;
+        come_back(&mut app);
+        assert_eq!((written(), app.problem), (before, false));
         std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 

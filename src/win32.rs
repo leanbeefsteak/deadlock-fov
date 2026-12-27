@@ -14,7 +14,8 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MB_ICONERROR, MessageBoxW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    FindWindowW, GetSystemMetrics, MB_ICONERROR, MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
+    SetForegroundWindow, ShowWindow,
 };
 
 /// Windows wants UTF-16 text that ends in a zero.
@@ -50,6 +51,13 @@ pub fn is_only_copy(title: &str) -> bool {
         }
         false
     }
+}
+
+/// Width divided by height. None if the main screen is upright, which no game is played on.
+pub fn main_screen_ratio() -> Option<f64> {
+    // SAFETY: only reads two numbers.
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    (width > height).then(|| f64::from(width) / f64::from(height))
 }
 
 /// Whether a program with this file name is running. It only reads the list of names, like Task Manager.
